@@ -13,17 +13,22 @@
 #   next_step     — Next step after completion (agent name or "tyg")
 #   message       — Full task instruction to send the agent
 #
-# Environment variables required:
-#   SUPABASE_URL        — Your Supabase project URL
-#   SUPABASE_ANON_KEY   — Your Supabase anon key
+# Environment variables:
 #   GATEWAY_URL         — OpenClaw gateway URL (default: http://localhost:18789)
 #   GATEWAY_TOKEN       — OpenClaw gateway token
+#   NERV_DB_PATH        — SQLite DB path (default: ./nerv.db)
+#   SUPABASE_URL        — Supabase project URL (optional, enables Supabase backend)
+#   SUPABASE_ANON_KEY   — Supabase anon key (optional)
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ANON_KEY="${SUPABASE_ANON_KEY:?'SUPABASE_ANON_KEY not set'}"
-SUPABASE_URL="${SUPABASE_URL:?'SUPABASE_URL not set'}"
+
+# ─── db.py helpers ───────────────────────────────────────────
+# All data access goes through db.py — works with both SQLite and Supabase
+_db() {
+  python3 "${SCRIPT_DIR}/db.py" "$@"
+}
 
 # ──────────────────────────────────────────────
 # Cancel mode: bash dispatch_task.sh cancel <task_id> [reason]
@@ -42,19 +47,15 @@ if [ "$1" = "cancel" ]; then
   echo "   Reason: $CANCEL_REASON"
   echo "=========================================="
 
-  # Check current task status
-  TASK_ROW=$(curl -s \
-    -H "apikey: ${ANON_KEY}" \
-    -H "Authorization: Bearer ${ANON_KEY}" \
-    "${SUPABASE_URL}/rest/v1/task_logs?task_id=eq.${CANCEL_TASK_ID}&select=task_id,status,assigned_to")
+  # Check current task status via db.py
+  TASK_JSON=$(_db task get "$CANCEL_TASK_ID" 2>/dev/null || echo "{}")
+  TASK_STATUS=$(echo "$TASK_JSON" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d.get('status',''))" 2>/dev/null)
+  TASK_AGENT=$(echo "$TASK_JSON" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d.get('assigned_to',''))" 2>/dev/null)
 
-  if ! echo "$TASK_ROW" | grep -q "\"task_id\""; then
+  if [ -z "$TASK_STATUS" ]; then
     echo "❌ Task not found: $CANCEL_TASK_ID"
     exit 1
   fi
-
-  TASK_STATUS=$(echo "$TASK_ROW" | python3 -c "import sys,json; rows=json.loads(sys.stdin.read()); print(rows[0]['status'])" 2>/dev/null)
-  TASK_AGENT=$(echo "$TASK_ROW" | python3 -c "import sys,json; rows=json.loads(sys.stdin.read()); print(rows[0]['assigned_to'])" 2>/dev/null)
 
   echo "   Current status: $TASK_STATUS  assigned_to: $TASK_AGENT"
 
@@ -64,21 +65,15 @@ if [ "$1" = "cancel" ]; then
     exit 0
   fi
 
-  # Mark as cancelled
-  HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH \
-    -H "apikey: ${ANON_KEY}" \
-    -H "Authorization: Bearer ${ANON_KEY}" \
-    -H "Content-Type: application/json" \
-    -d "{\"status\":\"cancelled\",\"output\":\"$CANCEL_REASON\",\"updated_at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" \
-    "${SUPABASE_URL}/rest/v1/task_logs?task_id=eq.${CANCEL_TASK_ID}")
+  # Mark as cancelled via db.py
+  _db task update "$CANCEL_TASK_ID" cancelled "$CANCEL_REASON"
+  echo "✅ task updated → cancelled"
 
-  [ "$HTTP_CODE" = "204" ] && echo "✅ task_logs updated → cancelled" || echo "⚠️  PATCH returned $HTTP_CODE"
-
-  # Notify agent if running/waiting
+  # Notify agent if it was active
   if [ "$TASK_STATUS" = "running" ] || [ "$TASK_STATUS" = "waiting" ]; then
     if [ -n "$TASK_AGENT" ] && [ "$TASK_AGENT" != "null" ]; then
       openclaw agent --agent "$TASK_AGENT" \
-        --message "【Task Cancelled】task_id: $CANCEL_TASK_ID has been cancelled. Reason: $CANCEL_REASON. If you are executing this task, stop immediately. Do not submit for review. Call db.sh ${TASK_AGENT} idle 'task cancelled'." \
+        --message "【Task Cancelled】task_id: $CANCEL_TASK_ID has been cancelled. Reason: $CANCEL_REASON. If you are executing this task, stop immediately. Do not submit for review. Call \`python3 agent_workflow.py idle ${TASK_AGENT}\` to clear your status." \
         --timeout 10 2>/dev/null || echo "⚠️  Notify timed out (agent may be idle)"
     fi
   fi
@@ -120,15 +115,11 @@ echo "   Next step: $NEXT_STEP"
 echo "=========================================="
 
 # Step 1: Check if task already exists
-EXISTING=$(curl -s \
-  -H "apikey: ${ANON_KEY}" \
-  -H "Authorization: Bearer ${ANON_KEY}" \
-  "${SUPABASE_URL}/rest/v1/task_logs?task_id=eq.${TASK_ID}&select=task_id,status")
+EXISTING_STATUS=$(_db task get "$TASK_ID" 2>/dev/null | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d.get('status',''))" 2>/dev/null || echo "")
 
-if echo "$EXISTING" | grep -q "\"task_id\""; then
-  STATUS=$(echo "$EXISTING" | grep -o '"status":"[^"]*"' | head -1 | cut -d'"' -f4)
-  echo "⚠️  Task $TASK_ID already exists, status: $STATUS"
-  if [ "$STATUS" = "done" ] || [ "$STATUS" = "qafailed" ]; then
+if [ -n "$EXISTING_STATUS" ]; then
+  echo "⚠️  Task $TASK_ID already exists, status: $EXISTING_STATUS"
+  if [ "$EXISTING_STATUS" = "done" ] || [ "$EXISTING_STATUS" = "qafailed" ]; then
     echo "❌ Task already in terminal state — cannot re-dispatch"
     exit 1
   fi
@@ -139,13 +130,10 @@ else
   echo "✅ Task registered: $TASK_ID → $AGENT [waiting]"
 fi
 
-# Step 3: Check agent status
-AGENT_STATUS=$(curl -s \
-  -H "apikey: ${ANON_KEY}" \
-  -H "Authorization: Bearer ${ANON_KEY}" \
-  "${SUPABASE_URL}/rest/v1/agent_status?id=eq.${AGENT}&select=status")
-CURRENT_STATUS=$(echo "$AGENT_STATUS" | grep -o '"status":"[^"]*"' | head -1 | cut -d'"' -f4)
-echo "   Agent status: ${CURRENT_STATUS:-unknown}"
+# Step 3: Check agent status via db.py
+AGENT_JSON=$(_db agent get "$AGENT" 2>/dev/null || echo "{}")
+CURRENT_STATUS=$(echo "$AGENT_JSON" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d.get('status','unknown'))" 2>/dev/null || echo "unknown")
+echo "   Agent status: $CURRENT_STATUS"
 
 # Step 4: Append standard footer to task message
 STANDARD_FOOTER="
@@ -153,11 +141,11 @@ STANDARD_FOOTER="
 ---
 ⚠️ Execution rules:
 - Keep each turn under 15 minutes
-- Write intermediate results to a file after each key step: ./results/${TASK_ID}_stepN.md
+- Write intermediate results to a file after each key step
 - If aborted mid-task, read intermediate files on retry instead of starting over
 
 ⚠️ Completion rule (non-negotiable):
-- Call \`agent_workflow.py done\` on completion (goes through QA review)
+- Call \`python3 agent_workflow.py done\` on completion (goes through QA review)
 - ❌ Do NOT use \`agent_workflow.py skip\` unless explicitly authorized in this instruction
 - next_step is locked to: $NEXT_STEP (do not modify)
 "
@@ -170,7 +158,7 @@ if [ "$CURRENT_STATUS" = "busy" ]; then
 else
   TMP_MSG=$(mktemp)
   echo "$FULL_MESSAGE" > "$TMP_MSG"
-  openclaw agent --agent "$AGENT" --message "$(cat $TMP_MSG)" --timeout 30
+  openclaw agent --agent "$AGENT" --message "$(cat "$TMP_MSG")" --timeout 30
   SEND_EXIT=$?
   rm -f "$TMP_MSG"
   if [ $SEND_EXIT -eq 0 ]; then
