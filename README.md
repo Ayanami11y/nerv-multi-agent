@@ -117,7 +117,7 @@ waiting ──► running ──► review ──► done ✅
 
 ## 📋 看板
 
-纯 Python 实现（`dashboard/server.py`，约 1100 行），无需 Node、npm 或编译步骤。
+纯 Python 实现（`dashboard/server.py`，约 1200 行），无需 Node、npm 或编译步骤。
 
 **功能：**
 - 任务看板：按状态列展示所有任务，支持搜索和筛选
@@ -125,11 +125,39 @@ waiting ──► running ──► review ──► done ✅
 - 审查轮次追踪：每个任务经历了几轮 QA
 - 时间线：任务流转完整记录
 - 自动刷新（30 秒）
+- **＋ DISPATCH 按钮**：点击弹窗填表，直接在看板里登记新任务
 
 ```bash
 source .env
 NERV_PORT=8080 python3 dashboard/server.py   # 自定义端口
 ```
+
+### HTTP API
+
+看板同时提供 REST API（同端口），适合脚本或其他系统集成：
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| `GET` | `/api/data` | 获取所有 agents + tasks + milestones |
+| `POST` | `/api/task/new` | 登记新任务（status: waiting） |
+| `POST` | `/api/task/cancel` | 取消任务 |
+| `POST` | `/api/agent/status` | 手动重置 agent 状态（恢复卡死） |
+
+```bash
+# 登记一个任务
+curl -s -X POST http://localhost:7878/api/task/new \
+  -H "Content-Type: application/json" \
+  -d '{"task_id":"task_001","assigned_to":"kira","title":"周报整理","next_step":"rei"}'
+
+# 某个 agent 崩溃卡在 busy，手动重置
+curl -s -X POST http://localhost:7878/api/agent/status \
+  -H "Content-Type: application/json" \
+  -d '{"agent_id":"kira","status":"idle"}'
+```
+
+完整 API 文档见 [docs/api.md](docs/api.md)。
+
+> ⚠️ `POST /api/task/new` 只写数据库。Agent 还需要收到具体指令才会开始干活——用 `dispatch_task.sh` 把这两步合在一起。
 
 ---
 

@@ -115,7 +115,7 @@ waiting ──► running ──► review ──► done ✅
 
 ## 📋 ダッシュボード
 
-純粋な Python（`dashboard/server.py`、約 1100 行）。Node、npm、ビルドステップは不要。
+純粋な Python（`dashboard/server.py`、約 1200 行）。Node、npm、ビルドステップは不要。
 
 **機能：**
 - タスクボード：ステータス別列表示、検索・フィルター
@@ -123,11 +123,25 @@ waiting ──► running ──► review ──► done ✅
 - レビューラウンド追跡：各タスクが何回 QA サイクルを経たか
 - タイムライン：完全なタスクフロー履歴
 - 30 秒ごとの自動更新
+- **＋ DISPATCH ボタン**：UI から直接タスクを登録できるフォーム付きモーダル
 
 ```bash
 source .env
 NERV_PORT=8080 python3 dashboard/server.py
 ```
+
+### HTTP API
+
+同じポートで REST API も提供：
+
+| メソッド | パス | 説明 |
+|---------|------|------|
+| `GET` | `/api/data` | agents + tasks + milestones を取得 |
+| `POST` | `/api/task/new` | 新規タスク登録（status: waiting） |
+| `POST` | `/api/task/cancel` | タスクをキャンセル |
+| `POST` | `/api/agent/status` | エージェント状態を手動リセット |
+
+詳細：[docs/api.md](docs/api.md)
 
 ---
 

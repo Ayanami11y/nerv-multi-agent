@@ -123,11 +123,33 @@ Pure Python, no Node/npm/build step. Run it anywhere Python runs.
 - Review round tracking: how many QA cycles each task took
 - Timeline: complete task flow history
 - Auto-refresh every 30 seconds
+- **＋ DISPATCH button**: click to open a form and register a new task directly from the UI
 
 ```bash
 source .env
 NERV_PORT=8080 python3 dashboard/server.py
 ```
+
+### HTTP API
+
+The dashboard also exposes a REST API on the same port:
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/data` | Get all agents + tasks + milestones |
+| `POST` | `/api/task/new` | Register a new task (status: waiting) |
+| `POST` | `/api/task/cancel` | Cancel a task |
+| `POST` | `/api/agent/status` | Manually reset agent status (recover a stuck agent) |
+
+```bash
+curl -s -X POST http://localhost:7878/api/task/new \
+  -H "Content-Type: application/json" \
+  -d '{"task_id":"task_001","assigned_to":"kira","title":"Weekly report","next_step":"rei"}'
+```
+
+Full reference: [docs/api.md](docs/api.md)
+
+> ⚠️ `POST /api/task/new` only writes to the database. The agent still needs to receive the actual instruction to start — use `dispatch_task.sh` which does both in one step.
 
 ---
 
