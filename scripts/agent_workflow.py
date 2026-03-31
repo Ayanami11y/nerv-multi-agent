@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
 """
-agent_workflow.py — Agent-side workflow script (kira/asuka/rei/l and similar)
+agent_workflow.py — Agent-side workflow script
 
 Usage:
   python agent_workflow.py start <agent> <task_id> <description> [--retry]
-      Called when task begins. Dedup check + set status=running + set agent busy.
+      Mark task as running + set agent busy. Dedup check on first call.
 
   python agent_workflow.py done <agent> <task_id> <output_summary> <next_step> [title] [input_summary]
-      Task complete. Submits to QA reviewer (Gojo).
+      Task complete. Submits to QA reviewer (Gojo) for review.
 
   python agent_workflow.py rework <agent> <task_id> <rework_summary> [title] [input_summary]
       Rework complete. Re-submits to QA reviewer.
 
-  python agent_workflow.py skip <agent> <task_id> <output_summary>
-      Skip QA review and mark directly done. Only for internal/config tasks.
+  python agent_workflow.py idle <agent> [note]
+      Set agent idle, check for queued tasks (NEXT_TASK).
 
-Environment variables required:
-  SUPABASE_URL        — Your Supabase project URL
-  SUPABASE_ANON_KEY   — Your Supabase anon key
+  python agent_workflow.py skip <agent> <task_id> <output_summary>
+      Skip QA review and mark done directly. Internal/config tasks only.
+
+Environment variables:
   GATEWAY_URL         — OpenClaw gateway URL (default: http://localhost:18789)
   GATEWAY_TOKEN       — OpenClaw gateway token
-  GOJO_SESSION_KEY    — Session key for QA reviewer (e.g., agent:gojo:main)
-  USER_NOTIFY_TARGET  — User notification target (IM user ID or channel)
+  GOJO_SESSION_KEY    — Session key for QA reviewer (default: agent:gojo:main)
+  NOTIFY_TARGET       — User notification target (IM user ID or channel)
+  NERV_DB_PATH        — SQLite DB path (default: ./nerv.db)
+  SUPABASE_URL        — Supabase project URL (optional, enables Supabase backend)
+  SUPABASE_ANON_KEY   — Supabase anon key (optional)
 """
 
 import sys
@@ -29,81 +33,28 @@ import os
 import re
 import subprocess
 import json
-import urllib.request
-import urllib.error
-from datetime import datetime, timezone
 
-# ===== Configuration (from environment) =====
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
-SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "")
-GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://localhost:18789")
-GATEWAY_TOKEN = os.environ.get("GATEWAY_TOKEN", "")
+# ── Bootstrap db.py path ─────────────────────────────────────
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import db as _db
+
+# ── Configuration ─────────────────────────────────────────────
+GATEWAY_URL      = os.environ.get("GATEWAY_URL",      "http://localhost:18789")
+GATEWAY_TOKEN    = os.environ.get("GATEWAY_TOKEN",    "")
 GOJO_SESSION_KEY = os.environ.get("GOJO_SESSION_KEY", "agent:gojo:main")
-UPDATE_SH = os.path.join(os.path.dirname(__file__), "update_supabase.sh")
+NOTIFY_TARGET    = os.environ.get("NOTIFY_TARGET",    "")
 
 
-# ===== Utilities =====
+# ══════════════════════════════════════════════════════════════
+# Utilities
+# ══════════════════════════════════════════════════════════════
 
-def run_sh(*args, capture=True):
-    """Run update_supabase.sh with given args. Returns (returncode, stdout, stderr)."""
-    cmd = ["bash", UPDATE_SH] + list(args)
-    print(f"  🔧 Running: {' '.join(cmd)}")
-    result = subprocess.run(cmd, capture_output=capture, text=True)
-    if result.stdout:
-        print(f"  📤 Output: {result.stdout.strip()}")
-    if result.stderr:
-        print(f"  ⚠️  stderr: {result.stderr.strip()}")
-    return result.returncode, result.stdout, result.stderr
-
-
-def run_sh_must(*args):
-    """Run update_supabase.sh; exit with non-zero on failure."""
-    code, stdout, stderr = run_sh(*args)
-    if code != 0:
-        print(f"❌ Command failed (exit {code})")
-        sys.exit(code)
-    return stdout
-
-
-def supabase_get(path):
-    """GET request to Supabase REST API."""
-    url = f"{SUPABASE_URL}{path}"
-    req = urllib.request.Request(url, headers={
-        "apikey": SUPABASE_ANON_KEY,
-        "Authorization": f"Bearer {SUPABASE_ANON_KEY}",
-    })
-    try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return json.loads(r.read())
-    except Exception as e:
-        print(f"  ⚠️  Supabase GET failed: {e}")
-        return None
-
-
-def get_task_status(task_id):
-    """Get current task status from database."""
-    rows = supabase_get(f"/rest/v1/task_logs?task_id=eq.{task_id}&select=status,review_round&limit=1")
-    if rows:
-        return rows[0].get("status"), rows[0].get("review_round", 0)
-    return None, 0
-
-
-def parse_next_task(idle_output):
-    """Parse NEXT_TASK from idle script output."""
-    match = re.search(r'NEXT_TASK task_id=(\S+)(?:\s+title=(.+))?', idle_output)
-    if match:
-        task_id = match.group(1)
-        title = (match.group(2) or "").strip()
-        print(f"⏭️  [NEXT_TASK] task_id={task_id} title={title}")
-        return task_id, title
-    return None, None
-
-
-def send_to_gojo(session_key, message):
+def send_to_agent(session_key: str, message: str) -> bool:
     """
-    Send message to QA reviewer.
-    Primary: openclaw agent CLI
-    Fallback: output [LLM_SESSIONS_SEND] marker for manual handling
+    Send a message to an agent via openclaw CLI.
+    Falls back to printing [LLM_SESSIONS_SEND] marker if CLI unavailable.
     """
     agent_id = None
     m = re.match(r"agent:([^:]+):main", session_key)
@@ -111,21 +62,22 @@ def send_to_gojo(session_key, message):
         agent_id = m.group(1)
 
     if agent_id:
-        print(f"  🚀 Sending via openclaw agent → {agent_id}")
+        print(f"  → Sending via openclaw agent → {agent_id}")
         try:
             r = subprocess.run(
                 ["openclaw", "agent", "--agent", agent_id, "-m", message, "--timeout", "30"],
                 capture_output=True, text=True, timeout=35
             )
             if r.returncode == 0:
-                print(f"  ✅ Sent successfully")
+                print("  ✅ Sent successfully")
                 return True
-            else:
-                print(f"  ⚠️  openclaw agent returned {r.returncode}")
+            print(f"  ⚠️  openclaw agent returned {r.returncode}: {r.stderr.strip()}")
+        except FileNotFoundError:
+            print("  ⚠️  openclaw not found in PATH")
         except Exception as e:
-            print(f"  ⚠️  openclaw agent error: {e}")
+            print(f"  ⚠️  openclaw error: {e}")
 
-    # Fallback: output LLM_SESSIONS_SEND marker
+    # Fallback: LLM marker (the calling agent's LLM will act on this)
     print(f"\n[LLM_SESSIONS_SEND] sessionKey={session_key}")
     print("====")
     print(message)
@@ -133,111 +85,163 @@ def send_to_gojo(session_key, message):
     return False
 
 
-# ===== Commands =====
+def notify_user(message: str):
+    """Send a notification to the user via OpenClaw gateway."""
+    if not NOTIFY_TARGET:
+        print(f"  ⚠️  NOTIFY_TARGET not set — skipping user notification")
+        print(f"      Message: {message}")
+        return
+    send_to_agent(NOTIFY_TARGET, message)
 
-def cmd_start(agent, task_id, description, retry=False):
-    """Mark task as started."""
-    print(f"\n{'='*50}")
-    print(f"🚀 Starting task: {task_id} (agent={agent})")
-    print(f"   Description: {description}")
-    print(f"   retry={retry}")
-    print(f"{'='*50}\n")
 
-    # Dedup check (skip if retry)
+def check_next_task(agent: str):
+    """Check for queued waiting tasks and print NEXT_TASK if found."""
+    waiting = _db.task_list(limit=100)
+    for t in waiting:
+        if t.get("assigned_to") == agent and t.get("status") == "waiting":
+            print(f"\n⏭️  NEXT_TASK task_id={t['task_id']} title={t.get('title', '')}")
+            print("   Proceed to execute this task next.")
+            return t["task_id"]
+    return None
+
+
+# ══════════════════════════════════════════════════════════════
+# Commands
+# ══════════════════════════════════════════════════════════════
+
+def cmd_start(agent: str, task_id: str, description: str, retry: bool = False):
+    """Mark task as running and agent as busy."""
+    print(f"\n{'='*52}")
+    print(f"🚀 START  {task_id}  (agent={agent})")
+    print(f"   {description}")
+    print(f"{'='*52}\n")
+
+    # Dedup check
     if not retry:
-        status, _ = get_task_status(task_id)
-        if status == "running":
-            print(f"⚠️  Task {task_id} already running. Use --retry to force restart.")
-            print("ℹ️  Proceeding (assuming this is a continuation).")
-        elif status in ("done", "qafailed"):
-            print(f"❌ Task {task_id} already in terminal state: {status}")
-            sys.exit(1)
+        task = _db.task_get(task_id)
+        if task:
+            if task["status"] == "running":
+                print(f"ℹ️  Task already running — continuing (use --retry to silence this)")
+            elif task["status"] in ("done", "qafailed", "cancelled"):
+                print(f"❌ Task already in terminal state: {task['status']}")
+                sys.exit(1)
 
-    run_sh_must(agent, "busy", task_id)
-    run_sh_must("log-update", task_id, "running", "")
-    print(f"\n✅ Task {task_id} is now running.")
+    _db.task_update(task_id, "running", description)
+    _db.agent_update(agent, status="busy", last_task=task_id)
+    print(f"✅ Task {task_id} → running | {agent} → busy")
 
 
-def cmd_done(agent, task_id, output_summary, next_step, title="", input_summary=""):
-    """Submit completed task for QA review."""
-    print(f"\n{'='*50}")
-    print(f"✅ Task done: {task_id} (agent={agent})")
-    print(f"   Output: {output_summary[:100]}...")
-    print(f"   Next step: {next_step}")
-    print(f"{'='*50}\n")
+def cmd_done(agent: str, task_id: str, output_summary: str,
+             next_step: str, title: str = "", input_summary: str = ""):
+    """Submit completed task to QA reviewer."""
+    print(f"\n{'='*52}")
+    print(f"✅ DONE   {task_id}  (agent={agent})")
+    print(f"   Output: {output_summary[:120]}")
+    print(f"   Next:   {next_step}")
+    print(f"{'='*52}\n")
 
-    # Submit to review
-    review_output = run_sh_must("log-update", task_id, "review", output_summary)
+    # Update task → review
+    _db.task_update(task_id, "review", output_summary)
 
-    # Get current review round
-    _, review_round = get_task_status(task_id)
-    review_round = review_round or 1
+    # Get review round
+    task = _db.task_get(task_id)
+    review_round = (task or {}).get("review_round") or 1
     review_task_id = f"review_{task_id}_r{review_round}"
 
-    # Build review request message
+    # Register review task for Gojo
+    try:
+        _db.task_new(
+            task_id       = review_task_id,
+            assigned_to   = "gojo",
+            title         = f"Review: {title or task_id}",
+            input_summary = f"Review task {task_id} round {review_round}",
+            next_step     = next_step,
+        )
+    except Exception:
+        pass  # Review task may already exist on retry
+
     review_msg = f"""【Review Request】task_id: {task_id}
-Executing agent: {agent}
+Agent: {agent}
 Review task ID: {review_task_id}
-Task title: {title or task_id}
-Output summary: {output_summary}
-Original requirement: {input_summary or '(see task_logs)'}
+Title: {title or task_id}
+Output: {output_summary}
+Requirement: {input_summary or '(see task_logs)'}
 next_step: {next_step}
 review_round: {review_round}
 
-Please review and call gojo_workflow.py pass or fail."""
+Please run: python gojo_workflow.py start {review_task_id}"""
 
-    print(f"\n📨 Sending review request to QA reviewer...")
-    send_to_gojo(GOJO_SESSION_KEY, review_msg)
-    print(f"\n✅ Review request sent. Task {task_id} is now in review.")
+    print(f"📨 Sending review request to Gojo...")
+    send_to_agent(GOJO_SESSION_KEY, review_msg)
+    print(f"\n✅ Task {task_id} → review (round {review_round})")
 
 
-def cmd_rework(agent, task_id, rework_summary, title="", input_summary=""):
+def cmd_rework(agent: str, task_id: str, rework_summary: str,
+               title: str = "", input_summary: str = ""):
     """Re-submit after rework."""
-    print(f"\n{'='*50}")
-    print(f"🔄 Rework complete: {task_id} (agent={agent})")
-    print(f"{'='*50}\n")
+    print(f"\n{'='*52}")
+    print(f"🔄 REWORK {task_id}  (agent={agent})")
+    print(f"{'='*52}\n")
 
-    run_sh_must("log-review-increment", task_id, rework_summary)
+    _db.task_review_increment(task_id, rework_summary)
 
-    _, review_round = get_task_status(task_id)
-    review_round = review_round or 1
+    task = _db.task_get(task_id)
+    review_round = (task or {}).get("review_round") or 1
     review_task_id = f"review_{task_id}_r{review_round}"
 
+    try:
+        _db.task_new(
+            task_id       = review_task_id,
+            assigned_to   = "gojo",
+            title         = f"Review: {title or task_id}",
+            input_summary = f"Rework of task {task_id} round {review_round}",
+            next_step     = (task or {}).get("next_step", "tyg"),
+        )
+    except Exception:
+        pass
+
     review_msg = f"""【Review Request】task_id: {task_id}
-Executing agent: {agent}
+Agent: {agent}
 Review task ID: {review_task_id}
-Task title: {title or task_id}
-Output summary: {rework_summary}
-Original requirement: {input_summary or '(see task_logs)'}
+Title: {title or task_id}
+Rework summary: {rework_summary}
 review_round: {review_round}
 
-Rework completed. Please re-review."""
+Rework completed. Please re-review.
+Run: python gojo_workflow.py start {review_task_id}"""
 
-    print(f"\n📨 Re-sending review request...")
-    send_to_gojo(GOJO_SESSION_KEY, review_msg)
-    print(f"\n✅ Rework submitted for review.")
-
-
-def cmd_skip(agent, task_id, output_summary):
-    """Skip QA review and mark task done directly. Internal/config tasks only."""
-    print(f"\n{'='*50}")
-    print(f"⏭️  Skipping review: {task_id} (agent={agent})")
-    print(f"   Output: {output_summary}")
-    print(f"{'='*50}\n")
-
-    run_sh_must("log-update", task_id, "done", output_summary, "--skip-review")
-
-    # Set agent idle and check for next task
-    idle_output = run_sh_must(agent, "idle", f"done (skip): {task_id}")
-    next_id, next_title = parse_next_task(idle_output)
-    if next_id:
-        print(f"\n⏭️  NEXT_TASK task_id={next_id} title={next_title}")
-        print("   Proceed to execute this task immediately.")
-
-    print(f"\n✅ Task {task_id} done (skipped review).")
+    print(f"📨 Re-sending to Gojo...")
+    send_to_agent(GOJO_SESSION_KEY, review_msg)
+    print(f"\n✅ Rework submitted (round {review_round})")
 
 
-# ===== Entry point =====
+def cmd_idle(agent: str, note: str = ""):
+    """Set agent idle and check for queued tasks."""
+    print(f"\n{'='*52}")
+    print(f"💤 IDLE   {agent}  {note}")
+    print(f"{'='*52}\n")
+
+    _db.agent_update(agent, status="idle")
+    print(f"✅ {agent} → idle")
+    check_next_task(agent)
+
+
+def cmd_skip(agent: str, task_id: str, output_summary: str):
+    """Skip QA review — for internal/config tasks only."""
+    print(f"\n{'='*52}")
+    print(f"⏭️  SKIP   {task_id}  (agent={agent})")
+    print(f"   ⚠️  QA review bypassed")
+    print(f"{'='*52}\n")
+
+    _db.task_update(task_id, "done", output_summary)
+    _db.agent_update(agent, status="idle", last_task=task_id)
+    print(f"✅ Task {task_id} → done (skipped review)")
+    check_next_task(agent)
+
+
+# ══════════════════════════════════════════════════════════════
+# Entry point
+# ══════════════════════════════════════════════════════════════
 
 def main():
     if len(sys.argv) < 2:
@@ -250,27 +254,33 @@ def main():
         if len(sys.argv) < 5:
             print("Usage: agent_workflow.py start <agent> <task_id> <description> [--retry]")
             sys.exit(1)
-        agent, task_id, description = sys.argv[2], sys.argv[3], sys.argv[4]
-        retry = "--retry" in sys.argv
-        cmd_start(agent, task_id, description, retry)
+        cmd_start(sys.argv[2], sys.argv[3], sys.argv[4], "--retry" in sys.argv)
 
     elif cmd == "done":
         if len(sys.argv) < 7:
             print("Usage: agent_workflow.py done <agent> <task_id> <output> <next_step> [title] [input_summary]")
             sys.exit(1)
-        agent, task_id, output, next_step = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-        title = sys.argv[6] if len(sys.argv) > 6 else ""
-        input_summary = sys.argv[7] if len(sys.argv) > 7 else ""
-        cmd_done(agent, task_id, output, next_step, title, input_summary)
+        cmd_done(
+            sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5],
+            sys.argv[6] if len(sys.argv) > 6 else "",
+            sys.argv[7] if len(sys.argv) > 7 else "",
+        )
 
     elif cmd == "rework":
         if len(sys.argv) < 5:
-            print("Usage: agent_workflow.py rework <agent> <task_id> <summary> [title] [input_summary]")
+            print("Usage: agent_workflow.py rework <agent> <task_id> <summary> [title] [input]")
             sys.exit(1)
-        agent, task_id, summary = sys.argv[2], sys.argv[3], sys.argv[4]
-        title = sys.argv[5] if len(sys.argv) > 5 else ""
-        input_summary = sys.argv[6] if len(sys.argv) > 6 else ""
-        cmd_rework(agent, task_id, summary, title, input_summary)
+        cmd_rework(
+            sys.argv[2], sys.argv[3], sys.argv[4],
+            sys.argv[5] if len(sys.argv) > 5 else "",
+            sys.argv[6] if len(sys.argv) > 6 else "",
+        )
+
+    elif cmd == "idle":
+        if len(sys.argv) < 3:
+            print("Usage: agent_workflow.py idle <agent> [note]")
+            sys.exit(1)
+        cmd_idle(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
 
     elif cmd == "skip":
         if len(sys.argv) < 5:
@@ -279,8 +289,8 @@ def main():
         cmd_skip(sys.argv[2], sys.argv[3], sys.argv[4])
 
     else:
-        print(f"Unknown command: {cmd}")
-        print("Valid commands: start, done, rework, skip")
+        print(f"❌ Unknown command: {cmd}")
+        print("Valid: start / done / rework / idle / skip")
         sys.exit(1)
 
 
