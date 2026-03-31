@@ -1,0 +1,25 @@
+{
+  "_comment": "Copy this file to config.json or export these values as environment variables.",
+
+  "NERV_PORT": "7878",
+
+  "GATEWAY_URL": "http://localhost:18789",
+  "GATEWAY_TOKEN": "your-openclaw-gateway-token",
+
+  "NERV_DB_PATH": "./nerv.db",
+
+  "SUPABASE_URL": "https://your-project.supabase.co",
+  "SUPABASE_ANON_KEY": "your-supabase-anon-key",
+
+  "_dispatch_comment": "DISPATCH_CHANNEL: feishu | feishu | webhook | openclaw",
+  "DISPATCH_CHANNEL": "feishu",
+
+  "_dispatch_target_comment": "For feishu/openclaw: session key of tyg (e.g. agent:main). For webhook: POST URL.",
+  "DISPATCH_TARGET": "agent:main",
+
+  "_feishu_comment": "Required when DISPATCH_CHANNEL=feishu. Get from Feishu Bot Webhook tab.",
+  "DISPATCH_FEISHU_WEBHOOK": "https://open.feishu.cn/open-apis/bot/v2/hook/your-webhook-token",
+
+  "GOJO_SESSION_KEY": "agent:gojo:main",
+  "NOTIFY_TARGET": "agent:main"
+}

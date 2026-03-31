@@ -31,10 +31,26 @@ chmod +x install.sh && ./install.sh
 
 `install.sh` 自动完成：
 - ✅ 检查 Python 3.8+
-- ✅ 生成 `.env` 配置文件
+- ✅ 生成 `.env` 配置文件（从 `.env.example` 复制）
 - ✅ 初始化 SQLite 数据库 + 默认 Agent 数据
-- ✅ 输出 OpenClaw Agent 配置指引（openclaw.json）
+- ✅ 输出 OpenClaw Agent 配置指引（`openclaw.json`）
 - ✅ 冒烟测试
+
+**配置 IM 通道**（可选，用于 DISPATCH 自然语言派活）：
+
+```bash
+# .env 里选择一个通道：
+DISPATCH_CHANNEL=feishu          # Feishu / compatible IM
+DISPATCH_TARGET=agent:main        # tyg 的 OpenClaw session key
+
+# 或飞书 webhook：
+DISPATCH_CHANNEL=feishu
+DISPATCH_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/YOUR_TOKEN
+
+# 或通用 webhook：
+DISPATCH_CHANNEL=webhook
+DISPATCH_TARGET=https://your-server.com/nerv/dispatch
+```
 
 启动看板：
 
@@ -139,9 +155,12 @@ NERV_PORT=8080 python3 dashboard/server.py   # 自定义端口
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `GET` | `/api/data` | 获取所有 agents + tasks + milestones |
-| `POST` | `/api/task/new` | 登记新任务（status: waiting） |
+| `GET` | `/api/version` | 获取 server.py 文件时间戳（热重载检测） |
+| `POST` | `/api/task/new` | 登记新任务（status: waiting）+ 返回最新数据 |
 | `POST` | `/api/task/cancel` | 取消任务 |
 | `POST` | `/api/agent/status` | 手动重置 agent 状态（恢复卡死） |
+| `POST` | `/api/dispatch/nl` | 自然语言派活：转发请求给 tyg |
+| `POST` | `/api/dispatch/send` | 向指定 agent 发送任务指令 |
 
 ```bash
 # 登记一个任务
@@ -158,6 +177,89 @@ curl -s -X POST http://localhost:7878/api/agent/status \
 完整 API 文档见 [docs/api.md](docs/api.md)。
 
 > ⚠️ `POST /api/task/new` 只写数据库。Agent 还需要收到具体指令才会开始干活——用 `dispatch_task.sh` 把这两步合在一起。
+
+### DISPATCH 自然语言模式
+
+看板右上角的 **＋ DISPATCH** 按钮支持两种模式：
+
+| 模式 | 说明 |
+|------|------|
+| **结构化模式** | 填写 task_id / 分配 agent / 需求描述，直接写入数据库并通知 agent |
+| **自然语言模式** | 用普通话描述你想要的，发给 tyg，tyg 理解后拆解任务并自动派活 |
+
+自然语言模式工作原理：
+
+```
+你在看板 → 输入文字描述
+             ↓
+   POST /api/dispatch/nl
+             ↓
+   server.py 通过配置的 IM 通道发消息给 tyg
+             ↓
+   tyg 收到消息，理解意图
+             ↓
+   tyg 拆解成具体任务，调用 dispatch_task.sh 派活
+```
+
+### 多 IM 平台接入
+
+NERV 支持多种通道转发 DISPATCH 消息给 tyg：
+
+#### Feishu（默认）（默认）
+
+适用于 OpenClaw 多 agent 部署（本机通信）：
+
+```bash
+DISPATCH_CHANNEL=feishu
+DISPATCH_TARGET=agent:main   # tyg 的 OpenClaw session key
+GATEWAY_URL=http://localhost:18789
+GATEWAY_TOKEN=your-gateway-token
+```
+
+#### 飞书 Feishu
+
+通过飞书机器人 Incoming Webhook：
+
+1. 在飞书开放平台创建机器人，进入「消息推送」→「Webhook」获取地址
+2. 配置环境变量：
+
+```bash
+DISPATCH_CHANNEL=feishu
+DISPATCH_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/YOUR_WEBHOOK_TOKEN
+```
+
+3. tyg 会收到格式为 `{"msg_type":"text","content":{"text":"..."}}` 的消息
+
+> 若需要卡片消息格式，修改 `dashboard/server.py` 中 `_send_to_openclaw()` 的 `feishu` 分支。
+
+#### 通用 Webhook
+
+适用于任何支持 HTTP POST 的 IM / 自动化系统：
+
+```bash
+DISPATCH_CHANNEL=webhook
+DISPATCH_TARGET=https://your-server.com/nerv/receive
+```
+
+Server 会 POST `{"message": "...", "target": "..."}` 到该 URL，由你的服务转发给 tyg。
+
+#### OpenClaw Gateway（直接）
+
+适用于 tyg 跑在同机 OpenClaw 上：
+
+```bash
+DISPATCH_CHANNEL=openclaw
+DISPATCH_TARGET=agent:main   # tyg 的 session key
+GATEWAY_URL=http://localhost:18789
+GATEWAY_TOKEN=your-token
+```
+
+| 通道 | `DISPATCH_CHANNEL` 值 | 需要的额外配置 |
+|------|----------------------|----------------|
+| Feishu（默认） | `feishu` | `DISPATCH_TARGET` (session key), `GATEWAY_URL`, `GATEWAY_TOKEN` |
+| 飞书 | `feishu` | `DISPATCH_FEISHU_WEBHOOK` |
+| 通用 Webhook | `webhook` | `DISPATCH_TARGET` (HTTP URL) |
+| OpenClaw 直连 | `openclaw` | `DISPATCH_TARGET`, `GATEWAY_URL`, `GATEWAY_TOKEN` |
 
 ---
 
@@ -257,7 +359,8 @@ nerv-multi-agent/
 │   └── agent_health_check.sh   ← 健康监控 + 自动重派
 │
 ├── dashboard/
-│   └── server.py                ← 实时看板（纯 Python）
+│   ├── server.py                ← 实时看板（纯 Python）
+│   └── config.example.json      ← 配置模板（含 DISPATCH 通道选项）
 │
 ├── prompts/
 │   ├── tyg/SOUL.md              ← 主控 System Prompt

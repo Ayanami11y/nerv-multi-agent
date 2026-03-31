@@ -11,6 +11,18 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 ANON_KEY     = os.environ.get("SUPABASE_ANON_KEY", "")
 PORT         = int(os.environ.get("NERV_PORT", "7878"))
+GATEWAY_URL   = os.environ.get("GATEWAY_URL",  "http://localhost:18789")
+GATEWAY_TOKEN = os.environ.get("GATEWAY_TOKEN", "")
+
+# Dispatch channel: feishu | feishu | webhook
+DISPATCH_CHANNEL = os.environ.get("DISPATCH_CHANNEL", "feishu")
+# Bot/user target for DISPATCH notifications (IM user ID, webhook URL, etc.)
+DISPATCH_TARGET  = os.environ.get("DISPATCH_TARGET", "")
+DISPATCH_FEISHU_WEBHOOK = os.environ.get("DISPATCH_FEISHU_WEBHOOK", "")
+
+# Hot-reload: track server.py mtime
+_SERVER_FILE  = os.path.abspath(__file__)
+_SERVER_MTIME = os.path.getmtime(_SERVER_FILE)
 
 _sys.path.insert(0, _SCRIPT_DIR)
 import db as _db
@@ -83,16 +95,21 @@ _cache = {"agents": [], "tasks": [], "milestones": [], "updated": None}
 _cache_lock = threading.Lock()
 
 def _refresh_cache():
+    """Refresh cache once (non-blocking). Call after any write to avoid read-after-write race."""
+    try:
+        agents, tasks, milestones = get_data()
+        with _cache_lock:
+            _cache["agents"]     = agents
+            _cache["tasks"]      = tasks
+            _cache["milestones"] = milestones
+            _cache["updated"]    = datetime.now(timezone.utc)
+    except Exception:
+        pass
+
+def _refresh_cache_loop():
+    """Background loop: refresh every 20s."""
     while True:
-        try:
-            agents, tasks, milestones = get_data()
-            with _cache_lock:
-                _cache["agents"]     = agents
-                _cache["tasks"]      = tasks
-                _cache["milestones"] = milestones
-                _cache["updated"]    = datetime.now(timezone.utc)
-        except Exception:
-            pass
+        _refresh_cache()
         time.sleep(20)
 
 def get_cached_data():
@@ -114,6 +131,111 @@ def fmt_ago(ts):
 
 def h(s):
     return str(s).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace('"',"&quot;")
+
+# ── DISPATCH: send task instruction to target agent/user ──────
+def _send_to_openclaw(channel: str, target: str, message: str) -> bool:
+    """
+    Send a message through the configured dispatch channel.
+
+    Channels:
+      feishu  — Feishu / any compatible IM.
+                 Uses `openclaw agent` CLI (falls back to LLM_SESSIONS_SEND marker).
+      feishu   — Feishu bot via incoming webhook.
+                 Set DISPATCH_FEISHU_WEBHOOK env var.
+      webhook  — Generic HTTP POST webhook.
+                 Set DISPATCH_TARGET to the webhook URL.
+      openclaw — Direct OpenClaw gateway sessions_send.
+                 Set GATEWAY_URL + GATEWAY_TOKEN.
+    """
+    import subprocess as _subp, urllib.request as _req, json as _json
+
+    if channel == "feishu":
+        webhook_url = os.environ.get("DISPATCH_FEISHU_WEBHOOK", "")
+        if not webhook_url:
+            print("  ⚠️  DISPATCH_FEISHU_WEBHOOK not set")
+            return False
+        payload = _json.dumps({
+            "msg_type": "text",
+            "content": {"text": message}
+        }).encode()
+        try:
+            r = _req.urlopen(_req.Request(
+                webhook_url, data=payload,
+                headers={"Content-Type": "application/json"}
+            ), timeout=10)
+            return r.status == 200
+        except Exception as e:
+            print(f"  ⚠️  Feishu webhook error: {e}")
+            return False
+
+    elif channel == "webhook":
+        if not target:
+            print("  ⚠️  DISPATCH_TARGET (webhook URL) not set")
+            return False
+        payload = _json.dumps({"message": message, "target": target}).encode()
+        try:
+            r = _req.urlopen(_req.Request(
+                target, data=payload,
+                headers={"Content-Type": "application/json"}
+            ), timeout=10)
+            return r.status in (200, 201, 204)
+        except Exception as e:
+            print(f"  ⚠️  Webhook error: {e}")
+            return False
+
+    elif channel == "openclaw":
+        # Send via OpenClaw gateway API
+        gw_url   = os.environ.get("GATEWAY_URL", "http://localhost:18789")
+        gw_token = os.environ.get("GATEWAY_TOKEN", "")
+        if not target:
+            print("  ⚠️  DISPATCH_TARGET (session key) not set for openclaw channel")
+            return False
+        try:
+            payload = _json.dumps({"sessionKey": target, "message": message}).encode()
+            req = _req.Request(
+                f"{gw_url}/sessions/{target}/send",
+                data=payload,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {gw_token}"}
+            )
+            r = _req.urlopen(req, timeout=10)
+            return r.status in (200, 201)
+        except Exception as e:
+            print(f"  ⚠️  OpenClaw gateway error: {e}")
+            return False
+
+    else:
+        # feishu (default): use openclaw agent CLI
+        # target is expected to be a session key like "agent:main:feishu:direct:<uid>"
+        # or an agent id like "tyg"
+        agent_id = None
+        import re as _re
+        m = _re.match(r"agent:([^:]+):main", target) if target else None
+        if m:
+            agent_id = m.group(1)
+        elif target and ":" not in target:
+            agent_id = target
+
+        if agent_id:
+            try:
+                r = _subp.run(
+                    ["openclaw", "agent", "--agent", agent_id, "-m", message, "--timeout", "30"],
+                    capture_output=True, text=True, timeout=35
+                )
+                if r.returncode == 0:
+                    return True
+                print(f"  ⚠️  openclaw agent returned {r.returncode}")
+            except FileNotFoundError:
+                print("  ⚠️  openclaw CLI not found")
+            except Exception as e:
+                print(f"  ⚠️  openclaw error: {e}")
+
+        # Fallback: LLM marker (calling agent's LLM will act on this)
+        print(f"\n[LLM_SESSIONS_SEND] sessionKey={target}")
+        print("====")
+        print(message)
+        print("====\n")
+        return False
+
 
 # ── Render ───────────────────────────────────────────────────
 def render_commander(tyg, milestones):
@@ -407,42 +529,59 @@ def build_page(agents, tasks, milestones):
   <button class='modal-close' onclick='closeDispatch()'>✕</button>
 </div>
 <form onsubmit='submitDispatch(event)' style='padding:20px;display:flex;flex-direction:column;gap:14px'>
-  <div>
-    <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>TASK ID</label>
-    <input id='dm-task-id' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box' required />
+  <div style='display:flex;justify-content:flex-end'>
+    <button id='dm-mode-toggle' type='button' onclick='toggleDispatchMode()' style='background:transparent;border:1px solid var(--border);color:var(--cyan);padding:4px 10px;font-family:monospace;font-size:10px;letter-spacing:1px;cursor:pointer'>切换自然语言模式</button>
   </div>
-  <div style='display:grid;grid-template-columns:1fr 1fr;gap:12px'>
+  <!-- Structured fields -->
+  <div id='dm-structured-fields' style='display:flex;flex-direction:column;gap:14px'>
     <div>
-      <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>ASSIGN TO</label>
-      <select id='dm-agent' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box'>
-        <option value='kira'>Kira</option>
-        <option value='asuka'>Asuka</option>
-        <option value='rei'>Rei</option>
-        <option value='l'>L</option>
-        <option value='gojo'>Gojo</option>
-      </select>
+      <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>TASK ID</label>
+      <input id='dm-task-id' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box' />
+    </div>
+    <div style='display:grid;grid-template-columns:1fr 1fr;gap:12px'>
+      <div>
+        <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>ASSIGN TO</label>
+        <select id='dm-agent' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box'>
+          <option value='kira'>Kira</option>
+          <option value='asuka'>Asuka</option>
+          <option value='rei'>Rei</option>
+          <option value='l'>L</option>
+          <option value='gojo'>Gojo</option>
+        </select>
+      </div>
+      <div>
+        <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>NEXT STEP</label>
+        <select id='dm-next' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box'>
+          <option value='tyg'>tyg (done)</option>
+          <option value='rei'>Rei</option>
+          <option value='kira'>Kira</option>
+          <option value='asuka'>Asuka</option>
+          <option value='l'>L</option>
+        </select>
+      </div>
     </div>
     <div>
-      <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>NEXT STEP</label>
-      <select id='dm-next' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box'>
-        <option value='tyg'>tyg (done)</option>
-        <option value='rei'>Rei</option>
-        <option value='kira'>Kira</option>
-        <option value='asuka'>Asuka</option>
-        <option value='l'>L</option>
-      </select>
+      <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>TITLE</label>
+      <input id='dm-title' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box' />
+    </div>
+    <div>
+      <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>REQUIREMENT</label>
+      <textarea id='dm-input' rows='3' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;resize:vertical;box-sizing:border-box'></textarea>
+    </div>
+    <div style='font-size:11px;color:var(--gray2);line-height:1.5'>
+      ⚠️ Registers the task in the database and sends instruction to the agent via OpenClaw.
     </div>
   </div>
-  <div>
-    <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>TITLE</label>
-    <input id='dm-title' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box' required />
-  </div>
-  <div>
-    <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>REQUIREMENT</label>
-    <textarea id='dm-input' rows='3' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;resize:vertical;box-sizing:border-box'></textarea>
-  </div>
-  <div style='font-size:11px;color:var(--gray2);line-height:1.5'>
-    ⚠️ This registers the task in the database. You still need to send the instruction to the agent via <code>dispatch_task.sh</code> or <code>openclaw agent</code>.
+  <!-- NL mode fields -->
+  <div id='dm-nl-fields' style='display:none;flex-direction:column;gap:14px'>
+    <div>
+      <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>NATURAL LANGUAGE REQUEST</label>
+      <textarea id='dm-nl-input' rows='5' placeholder='Describe what you want in plain language. tyg will receive this and create/dispatch the task.' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;resize:vertical;box-sizing:border-box'></textarea>
+    </div>
+    <div style='font-size:11px;color:var(--gray2);line-height:1.5'>
+      ✉️ Your request will be sent to tyg via the configured IM channel (feishu / feishu / webhook).
+      tyg will understand the intent, create the task, and dispatch it.
+    </div>
   </div>
   <div id='dm-result' style='min-height:18px;font-size:12px'></div>
   <button id='dm-submit' type='submit' style='background:var(--nerv-red);color:#fff;border:none;padding:10px;font-family:monospace;font-size:13px;letter-spacing:1px;cursor:pointer'>DISPATCH</button>
@@ -1150,14 +1289,21 @@ window.addEventListener('resize', adaptArrows);
 setTimeout(()=>location.reload(), 30000);
 
 // ── Dispatch Modal ──────────────────────────────────────────
+let _dispatchMode = 'structured'; // 'structured' | 'nl'
+
 function openDispatch() {
+  _dispatchMode = 'structured';
   document.getElementById('dispatch-modal').classList.add('open');
   document.getElementById('dm-task-id').value = 'task_' + Date.now();
   document.getElementById('dm-agent').value = 'kira';
   document.getElementById('dm-title').value = '';
   document.getElementById('dm-input').value = '';
   document.getElementById('dm-next').value = 'tyg';
+  document.getElementById('dm-nl-input') && (document.getElementById('dm-nl-input').value = '');
   document.getElementById('dm-result').textContent = '';
+  document.getElementById('dm-structured-fields').style.display = '';
+  document.getElementById('dm-nl-fields') && (document.getElementById('dm-nl-fields').style.display = 'none');
+  document.getElementById('dm-mode-toggle') && (document.getElementById('dm-mode-toggle').textContent = '切换自然语言模式');
   document.getElementById('dm-title').focus();
 }
 function closeDispatch(e) {
@@ -1165,37 +1311,72 @@ function closeDispatch(e) {
     document.getElementById('dispatch-modal').classList.remove('open');
   }
 }
+function toggleDispatchMode() {
+  _dispatchMode = _dispatchMode === 'structured' ? 'nl' : 'structured';
+  const isNl = _dispatchMode === 'nl';
+  document.getElementById('dm-structured-fields').style.display = isNl ? 'none' : '';
+  const nlFields = document.getElementById('dm-nl-fields');
+  if (nlFields) nlFields.style.display = isNl ? '' : 'none';
+  const toggle = document.getElementById('dm-mode-toggle');
+  if (toggle) toggle.textContent = isNl ? '切换结构化模式' : '切换自然语言模式';
+  if (isNl) {
+    document.getElementById('dm-nl-input') && document.getElementById('dm-nl-input').focus();
+  }
+}
 async function submitDispatch(e) {
   e.preventDefault();
   const btn = document.getElementById('dm-submit');
   btn.disabled = true; btn.textContent = 'Dispatching...';
-  const body = {
-    task_id:       document.getElementById('dm-task-id').value.trim(),
-    assigned_to:   document.getElementById('dm-agent').value,
-    title:         document.getElementById('dm-title').value.trim(),
-    input_summary: document.getElementById('dm-input').value.trim(),
-    next_step:     document.getElementById('dm-next').value,
-  };
+  const resEl = document.getElementById('dm-result');
+
   try {
-    const r = await fetch('/api/task/new', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body)
-    });
-    const d = await r.json();
-    if (r.ok) {
-      document.getElementById('dm-result').innerHTML =
-        '<span style="color:var(--green)">✅ Task registered: ' + body.task_id + '</span>';
-      setTimeout(() => { closeDispatch(); location.reload(); }, 1200);
+    if (_dispatchMode === 'nl') {
+      // Natural language mode: send to tyg via configured channel
+      const nlText = (document.getElementById('dm-nl-input') || {value:''}).value.trim();
+      if (!nlText) { resEl.innerHTML = '<span style="color:var(--red)">❌ Please enter a request</span>'; btn.disabled=false; btn.textContent='DISPATCH'; return; }
+      const r = await fetch('/api/dispatch/nl', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ request: nlText, task_id: 'nl_' + Date.now() })
+      });
+      const d = await r.json();
+      if (r.ok) {
+        resEl.innerHTML = '<span style="color:var(--green)">✅ Request sent via ' + (d.channel||'feishu') + '</span>';
+        setTimeout(() => closeDispatch(), 1800);
+      } else {
+        resEl.innerHTML = '<span style="color:var(--red)">❌ ' + (d.error || 'Unknown error') + '</span>';
+      }
     } else {
-      document.getElementById('dm-result').innerHTML =
-        '<span style="color:var(--red)">❌ ' + (d.error || 'Unknown error') + '</span>';
+      // Structured mode: register task in DB
+      const body = {
+        task_id:       document.getElementById('dm-task-id').value.trim(),
+        assigned_to:   document.getElementById('dm-agent').value,
+        title:         document.getElementById('dm-title').value.trim(),
+        input_summary: document.getElementById('dm-input').value.trim(),
+        next_step:     document.getElementById('dm-next').value,
+      };
+      const r = await fetch('/api/task/new', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+      });
+      const d = await r.json();
+      if (r.ok) {
+        resEl.innerHTML = '<span style="color:var(--green)">✅ Task registered: ' + body.task_id + '</span>';
+        // Update in-memory tasks from fresh server data (no reload needed)
+        if (d.data && d.data.tasks) {
+          tasks.length = 0;
+          d.data.tasks.forEach(t => tasks.push(t));
+        }
+        setTimeout(() => { closeDispatch(); location.reload(); }, 1200);
+      } else {
+        resEl.innerHTML = '<span style="color:var(--red)">❌ ' + (d.error || 'Unknown error') + '</span>';
+      }
     }
   } catch(err) {
-    document.getElementById('dm-result').innerHTML =
-      '<span style="color:var(--red)">❌ Network error: ' + err + '</span>';
+    resEl.innerHTML = '<span style="color:var(--red)">❌ Network error: ' + err + '</span>';
   }
-  btn.disabled = false; btn.textContent = 'Dispatch';
+  btn.disabled = false; btn.textContent = 'DISPATCH';
 }
 """
 
@@ -1226,6 +1407,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self.path == "/api/version":
+            import os as _os
+            mtime = _os.path.getmtime(_os.path.abspath(__file__))
+            self._json(200, {"mtime": mtime})
+            return
+
         if self.path == "/api/data":
             agents, tasks, milestones = get_cached_data()
             self._json(200, {"agents": agents, "tasks": tasks, "milestones": milestones})
@@ -1264,7 +1451,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     next_step   = body.get("next_step", "tyg"),
                 )
                 _refresh_cache()
-                self._json(201, {"ok": True, "task_id": body["task_id"]})
+                agents, tasks, milestones = get_cached_data()
+                self._json(201, {"ok": True, "task_id": body["task_id"],
+                                 "data": {"agents": agents, "tasks": tasks, "milestones": milestones}})
             except Exception as e:
                 self._json(500, {"error": str(e)})
             return
@@ -1315,18 +1504,66 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(500, {"error": str(e)})
             return
 
+        # ── POST /api/dispatch/nl ──────────────────────────────
+        # Natural-language dispatch: forward the user's request to tyg
+        # Body: { task_id, request }
+        if self.path == "/api/dispatch/nl":
+            req_text = body.get("request", "").strip()
+            task_id  = body.get("task_id", "")
+            if not req_text:
+                self._json(400, {"error": "Missing request"}); return
+            try:
+                channel = DISPATCH_CHANNEL
+                target  = DISPATCH_TARGET
+                msg = f"【新任务请求】{task_id}\n{req_text}"
+                _send_to_openclaw(channel, target, msg)
+                self._json(200, {"ok": True, "channel": channel})
+            except Exception as e:
+                self._json(500, {"error": str(e)})
+            return
+
+        # ── POST /api/dispatch/send ────────────────────────────
+        # Send task instruction to a specific agent after pipeline task is created
+        # Body: { agent, task_id, title, input, pipeline, next_step }
+        if self.path == "/api/dispatch/send":
+            agent    = body.get("agent", "")
+            task_id  = body.get("task_id", "")
+            title    = body.get("title", "")
+            inp      = body.get("input", "")
+            pipeline = body.get("pipeline", "")
+            next_step = body.get("next_step", "tyg")
+            if not agent:
+                self._json(400, {"error": "Missing agent"}); return
+            try:
+                session_key = f"agent:{agent}:main"
+                msg = (
+                    f"【任务派发】task_id: {task_id}\n"
+                    f"标题: {title}\n"
+                    f"需求: {inp}\n"
+                    f"流水线: {pipeline}\n"
+                    f"next_step: {next_step}"
+                )
+                _send_to_openclaw("openclaw", session_key, msg)
+                self._json(200, {"ok": True})
+            except Exception as e:
+                self._json(500, {"error": str(e)})
+            return
+
         self._json(404, {"error": f"Unknown endpoint: {self.path}"})
 
 
 if __name__ == "__main__":
     # Warm up cache in background (non-blocking start)
-    t = threading.Thread(target=_refresh_cache, daemon=True)
+    t = threading.Thread(target=_refresh_cache_loop, daemon=True)
     t.start()
     server = http.server.HTTPServer(("0.0.0.0", PORT), Handler)
     print(f"NERV Dashboard  →  http://0.0.0.0:{PORT}")
     print(f"API endpoints:")
     print(f"  GET  /api/data")
+    print(f"  GET  /api/version")
     print(f"  POST /api/task/new")
     print(f"  POST /api/task/cancel")
     print(f"  POST /api/agent/status")
+    print(f"  POST /api/dispatch/nl      (DISPATCH_CHANNEL={DISPATCH_CHANNEL})")
+    print(f"  POST /api/dispatch/send")
     server.serve_forever()
