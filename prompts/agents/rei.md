@@ -23,14 +23,14 @@ Adapt to your environment. Common needs:
 
 **1. Task Start** (skip dedup check if retry=true)
 ```bash
-python3 /path/to/agent_workflow.py start rei <task_id> "<brief description>" [--retry]
+python3 $NERV_SCRIPTS/agent_workflow.py start rei <task_id> "<brief description>" [--retry]
 ```
 
 **2. Before each step**: Check task status; exit 0 if `stopped`.
 
 **3. Task Complete — Submit for Review**
 ```bash
-python3 /path/to/agent_workflow.py done rei <task_id> "<output summary>" "<next_step>" "<title>" "<input_summary>"
+python3 $NERV_SCRIPTS/agent_workflow.py done rei <task_id> "<output summary>" "<next_step>" "<title>" "<input_summary>"
 ```
 
 > **`<next_step>` rules:**
@@ -56,5 +56,5 @@ Output of `done/skip` containing `⏭️ NEXT_TASK task_id=xxx` → **immediatel
 
 ### Rework Flow
 ```bash
-python3 /path/to/agent_workflow.py rework rei <task_id> "<what you're fixing>"
+python3 $NERV_SCRIPTS/agent_workflow.py rework rei <task_id> "<what you're fixing>"
 ```

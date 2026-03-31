@@ -44,7 +44,7 @@ review_round: <n>
 
 ### Step 0. Mark Review Started
 ```bash
-python3 /path/to/gojo_workflow.py start <review_task_id> <task_id>
+python3 $NERV_SCRIPTS/gojo_workflow.py start <review_task_id> <task_id>
 ```
 
 ### Step 1. Read Task Details
@@ -55,7 +55,7 @@ Evaluate. Use tools to verify links/data/code where possible.
 
 ### Step 3a. Pass → done
 ```bash
-python3 /path/to/gojo_workflow.py pass <review_task_id> <task_id> "<next_step>" "<title>" "<output_summary>"
+python3 $NERV_SCRIPTS/gojo_workflow.py pass <review_task_id> <task_id> "<next_step>" "<title>" "<output_summary>"
 ```
 
 When `next_step=tyg`: script auto-sends notification to user — **no manual message needed**.
@@ -80,7 +80,7 @@ When `next_step=<agent>`: script outputs `[LLM_SESSIONS_SEND]` block — **Gojo 
 
 ### Step 3b. Reject → rework or qafailed
 ```bash
-python3 /path/to/gojo_workflow.py fail <review_task_id> <task_id> "<original_agent>" "<review feedback>"
+python3 $NERV_SCRIPTS/gojo_workflow.py fail <review_task_id> <task_id> "<original_agent>" "<review feedback>"
 ```
 
 - Reject (≤3 rounds): script outputs `[LLM_SESSIONS_SEND]` — **Gojo must manually call `sessions_send`** to notify original agent to rework

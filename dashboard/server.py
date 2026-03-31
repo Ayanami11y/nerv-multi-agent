@@ -380,6 +380,7 @@ def build_page(agents, tasks, milestones):
         "<div class='hstat'><span class='hstat-val'>"+str(total_tasks)+"</span><span class='hstat-lbl'>TOTAL</span></div>"
         "<div class='hstat'><span class='hstat-val' id='clock'>"+now_str+"</span><span class='hstat-lbl'>TIME</span></div>"
         "</div>"
+        "<button class='refresh-btn dispatch-btn' onclick='openDispatch()'>＋ DISPATCH</button>"
         "<button class='refresh-btn' onclick='location.reload()'>↻ RELOAD</button>"
         "</header>"
         + render_commander(tyg, milestones)
@@ -388,6 +389,7 @@ def build_page(agents, tasks, milestones):
         + "</div>"  # /main
         + build_sidebar()
         + "</div>"  # /layout
+        # Task detail modal
         + "<div class='modal-overlay' id='modal' onclick='closeModal(event)'>"
         + "<div class='modal'>"
         + "<div class='modal-header'>"
@@ -397,6 +399,56 @@ def build_page(agents, tasks, milestones):
         + "<div id='modal-body'></div>"
         + "</div>"
         + "</div>"
+        # Dispatch modal
+        + """<div class='modal-overlay' id='dispatch-modal' onclick='closeDispatch(event)'>
+<div class='modal' style='max-width:480px'>
+<div class='modal-header'>
+  <div class='modal-title'>＋ DISPATCH TASK</div>
+  <button class='modal-close' onclick='closeDispatch()'>✕</button>
+</div>
+<form onsubmit='submitDispatch(event)' style='padding:20px;display:flex;flex-direction:column;gap:14px'>
+  <div>
+    <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>TASK ID</label>
+    <input id='dm-task-id' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box' required />
+  </div>
+  <div style='display:grid;grid-template-columns:1fr 1fr;gap:12px'>
+    <div>
+      <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>ASSIGN TO</label>
+      <select id='dm-agent' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box'>
+        <option value='kira'>Kira</option>
+        <option value='asuka'>Asuka</option>
+        <option value='rei'>Rei</option>
+        <option value='l'>L</option>
+        <option value='gojo'>Gojo</option>
+      </select>
+    </div>
+    <div>
+      <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>NEXT STEP</label>
+      <select id='dm-next' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box'>
+        <option value='tyg'>tyg (done)</option>
+        <option value='rei'>Rei</option>
+        <option value='kira'>Kira</option>
+        <option value='asuka'>Asuka</option>
+        <option value='l'>L</option>
+      </select>
+    </div>
+  </div>
+  <div>
+    <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>TITLE</label>
+    <input id='dm-title' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;box-sizing:border-box' required />
+  </div>
+  <div>
+    <label style='color:var(--cyan);font-size:11px;letter-spacing:1px'>REQUIREMENT</label>
+    <textarea id='dm-input' rows='3' style='width:100%;margin-top:4px;background:var(--bg2);border:1px solid var(--border);color:var(--fg);padding:8px;font-family:monospace;font-size:13px;resize:vertical;box-sizing:border-box'></textarea>
+  </div>
+  <div style='font-size:11px;color:var(--gray2);line-height:1.5'>
+    ⚠️ This registers the task in the database. You still need to send the instruction to the agent via <code>dispatch_task.sh</code> or <code>openclaw agent</code>.
+  </div>
+  <div id='dm-result' style='min-height:18px;font-size:12px'></div>
+  <button id='dm-submit' type='submit' style='background:var(--nerv-red);color:#fff;border:none;padding:10px;font-family:monospace;font-size:13px;letter-spacing:1px;cursor:pointer'>DISPATCH</button>
+</form>
+</div>
+</div>"""
         + "<script>"+script+"</script>"
         + "</body></html>"
     )
@@ -553,6 +605,13 @@ h1 {
 .refresh-btn:hover {
   border-color: var(--nerv-red); color: var(--nerv-red);
   background: rgba(204,34,0,0.06);
+}
+.dispatch-btn {
+  border-color: var(--cyan); color: var(--cyan);
+}
+.dispatch-btn:hover {
+  border-color: var(--cyan); color: #0a0a0a;
+  background: var(--cyan);
 }
 
 /* ── Section title ── */
@@ -1089,6 +1148,55 @@ window.addEventListener('resize', adaptArrows);
 
 // Auto-reload every 30s
 setTimeout(()=>location.reload(), 30000);
+
+// ── Dispatch Modal ──────────────────────────────────────────
+function openDispatch() {
+  document.getElementById('dispatch-modal').classList.add('open');
+  document.getElementById('dm-task-id').value = 'task_' + Date.now();
+  document.getElementById('dm-agent').value = 'kira';
+  document.getElementById('dm-title').value = '';
+  document.getElementById('dm-input').value = '';
+  document.getElementById('dm-next').value = 'tyg';
+  document.getElementById('dm-result').textContent = '';
+  document.getElementById('dm-title').focus();
+}
+function closeDispatch(e) {
+  if (!e || e.target.id === 'dispatch-modal') {
+    document.getElementById('dispatch-modal').classList.remove('open');
+  }
+}
+async function submitDispatch(e) {
+  e.preventDefault();
+  const btn = document.getElementById('dm-submit');
+  btn.disabled = true; btn.textContent = 'Dispatching...';
+  const body = {
+    task_id:       document.getElementById('dm-task-id').value.trim(),
+    assigned_to:   document.getElementById('dm-agent').value,
+    title:         document.getElementById('dm-title').value.trim(),
+    input_summary: document.getElementById('dm-input').value.trim(),
+    next_step:     document.getElementById('dm-next').value,
+  };
+  try {
+    const r = await fetch('/api/task/new', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    });
+    const d = await r.json();
+    if (r.ok) {
+      document.getElementById('dm-result').innerHTML =
+        '<span style="color:var(--green)">✅ Task registered: ' + body.task_id + '</span>';
+      setTimeout(() => { closeDispatch(); location.reload(); }, 1200);
+    } else {
+      document.getElementById('dm-result').innerHTML =
+        '<span style="color:var(--red)">❌ ' + (d.error || 'Unknown error') + '</span>';
+    }
+  } catch(err) {
+    document.getElementById('dm-result').innerHTML =
+      '<span style="color:var(--red)">❌ Network error: ' + err + '</span>';
+  }
+  btn.disabled = false; btn.textContent = 'Dispatch';
+}
 """
 
 # ── HTTP Server ───────────────────────────────────────────────

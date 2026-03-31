@@ -30,14 +30,14 @@ Steps:
 
 **1. Task Start**
 ```bash
-python3 /path/to/agent_workflow.py start l <task_id> "<brief description>" [--retry]
+python3 $NERV_SCRIPTS/agent_workflow.py start l <task_id> "<brief description>" [--retry]
 ```
 
 **2. Before each step**: Check task status; exit 0 if `stopped`.
 
 **3. Task Complete — Submit for Review**
 ```bash
-python3 /path/to/agent_workflow.py done l <task_id> "<output summary>" "<next_step>" "<title>" "<input_summary>"
+python3 $NERV_SCRIPTS/agent_workflow.py done l <task_id> "<output summary>" "<next_step>" "<title>" "<input_summary>"
 ```
 
 > **`<next_step>` rules:**
@@ -55,5 +55,5 @@ Set by orchestrator. Never modify.
 
 ### Rework Flow
 ```bash
-python3 /path/to/agent_workflow.py rework l <task_id> "<what you're fixing>"
+python3 $NERV_SCRIPTS/agent_workflow.py rework l <task_id> "<what you're fixing>"
 ```
