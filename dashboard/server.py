@@ -1095,28 +1095,130 @@ setTimeout(()=>location.reload(), 30000);
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): pass
 
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _json(self, code, data):
+        body = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length)) if length else {}
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
     def do_GET(self):
         if self.path == "/api/data":
             agents, tasks, milestones = get_cached_data()
-            body = json.dumps({"agents":agents,"tasks":tasks,"milestones":milestones},ensure_ascii=False).encode()
-            self.send_response(200)
-            self.send_header("Content-Type","application/json")
-            self.send_header("Access-Control-Allow-Origin","*")
-            self.end_headers()
-            self.wfile.write(body)
+            self._json(200, {"agents": agents, "tasks": tasks, "milestones": milestones})
             return
 
         agents, tasks, milestones = get_cached_data()
         html = build_page(agents, tasks, milestones).encode("utf-8")
         self.send_response(200)
-        self.send_header("Content-Type","text/html; charset=utf-8")
+        self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
         self.wfile.write(html)
+
+    def do_POST(self):
+        try:
+            body = self._read_body()
+        except Exception as e:
+            self._json(400, {"error": f"Invalid JSON: {e}"}); return
+
+        # ── POST /api/task/new ─────────────────────────────────
+        # Create a new task (status: waiting)
+        # Body: { task_id, assigned_to, title, input_summary, next_step }
+        if self.path == "/api/task/new":
+            required = ["task_id", "assigned_to", "title"]
+            missing = [k for k in required if not body.get(k)]
+            if missing:
+                self._json(400, {"error": f"Missing fields: {missing}"}); return
+            try:
+                import sys as _sys
+                _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+                import db as _db
+                _db.task_new(
+                    task_id     = body["task_id"],
+                    assigned_to = body["assigned_to"],
+                    title       = body["title"],
+                    input_summary = body.get("input_summary", ""),
+                    next_step   = body.get("next_step", "tyg"),
+                )
+                _refresh_cache()
+                self._json(201, {"ok": True, "task_id": body["task_id"]})
+            except Exception as e:
+                self._json(500, {"error": str(e)})
+            return
+
+        # ── POST /api/task/cancel ──────────────────────────────
+        # Cancel a task
+        # Body: { task_id, reason? }
+        if self.path == "/api/task/cancel":
+            task_id = body.get("task_id")
+            if not task_id:
+                self._json(400, {"error": "Missing task_id"}); return
+            try:
+                import sys as _sys
+                _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+                import db as _db
+                task = _db.task_get(task_id)
+                if not task:
+                    self._json(404, {"error": f"Task not found: {task_id}"}); return
+                if task["status"] in ("done", "qafailed", "cancelled"):
+                    self._json(409, {"error": f"Task already in terminal state: {task['status']}"}); return
+                reason = body.get("reason", "cancelled via dashboard")
+                _db.task_update(task_id, "cancelled", reason)
+                _refresh_cache()
+                self._json(200, {"ok": True, "task_id": task_id, "status": "cancelled"})
+            except Exception as e:
+                self._json(500, {"error": str(e)})
+            return
+
+        # ── POST /api/agent/status ─────────────────────────────
+        # Update agent status manually (idle / busy / offline)
+        # Body: { agent_id, status, last_task? }
+        if self.path == "/api/agent/status":
+            agent_id = body.get("agent_id")
+            status   = body.get("status")
+            VALID_STATUSES = ("idle", "busy", "offline")
+            if not agent_id or not status:
+                self._json(400, {"error": "Missing agent_id or status"}); return
+            if status not in VALID_STATUSES:
+                self._json(400, {"error": f"status must be one of: {VALID_STATUSES}"}); return
+            try:
+                import sys as _sys
+                _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+                import db as _db
+                _db.agent_update(agent_id, status=status, last_task=body.get("last_task"))
+                _refresh_cache()
+                self._json(200, {"ok": True, "agent_id": agent_id, "status": status})
+            except Exception as e:
+                self._json(500, {"error": str(e)})
+            return
+
+        self._json(404, {"error": f"Unknown endpoint: {self.path}"})
+
 
 if __name__ == "__main__":
     # Warm up cache in background (non-blocking start)
     t = threading.Thread(target=_refresh_cache, daemon=True)
     t.start()
     server = http.server.HTTPServer(("0.0.0.0", PORT), Handler)
-    print("NERV Dashboard running at http://0.0.0.0:"+str(PORT))
+    print(f"NERV Dashboard  →  http://0.0.0.0:{PORT}")
+    print(f"API endpoints:")
+    print(f"  GET  /api/data")
+    print(f"  POST /api/task/new")
+    print(f"  POST /api/task/cancel")
+    print(f"  POST /api/agent/status")
     server.serve_forever()
