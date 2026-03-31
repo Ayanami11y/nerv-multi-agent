@@ -78,7 +78,7 @@ if [ "$1" = "cancel" ]; then
   if [ "$TASK_STATUS" = "running" ] || [ "$TASK_STATUS" = "waiting" ]; then
     if [ -n "$TASK_AGENT" ] && [ "$TASK_AGENT" != "null" ]; then
       openclaw agent --agent "$TASK_AGENT" \
-        --message "【Task Cancelled】task_id: $CANCEL_TASK_ID has been cancelled. Reason: $CANCEL_REASON. If you are executing this task, stop immediately. Do not submit for review. Call update_supabase.sh ${TASK_AGENT} idle 'task cancelled'." \
+        --message "【Task Cancelled】task_id: $CANCEL_TASK_ID has been cancelled. Reason: $CANCEL_REASON. If you are executing this task, stop immediately. Do not submit for review. Call db.sh ${TASK_AGENT} idle 'task cancelled'." \
         --timeout 10 2>/dev/null || echo "⚠️  Notify timed out (agent may be idle)"
     fi
   fi
@@ -135,7 +135,7 @@ if echo "$EXISTING" | grep -q "\"task_id\""; then
   echo "   Already exists (non-terminal), skipping registration"
 else
   # Step 2: Register task
-  bash "${SCRIPT_DIR}/update_supabase.sh" log-new "$TASK_ID" "$AGENT" "$TITLE" "$INPUT_SUMMARY" "$NEXT_STEP"
+  bash "${SCRIPT_DIR}/db.sh" log-new "$TASK_ID" "$AGENT" "$TITLE" "$INPUT_SUMMARY" "$NEXT_STEP"
   echo "✅ Task registered: $TASK_ID → $AGENT [waiting]"
 fi
 
